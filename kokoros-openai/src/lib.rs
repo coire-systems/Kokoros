@@ -350,6 +350,11 @@ struct SpeechRequest {
     #[serde(default)]
     stream: Option<bool>,
 
+    /// Include word-level timestamps in response (for lip sync)
+    /// When true, returns NDJSON with timestamps first, then audio chunks
+    #[serde(default)]
+    include_timestamps: Option<bool>,
+
     // OpenAI API compatibility parameters - accepted but not implemented
     // These fields ensure request parsing compatibility with OpenAI clients
     /// Return download link after generation (not implemented)
@@ -541,6 +546,7 @@ async fn handle_tts(
         speed: Speed(speed),
         initial_silence,
         stream,
+        include_timestamps,
         ..
     } = speech_request;
 
@@ -551,12 +557,26 @@ async fn handle_tts(
     let should_stream = stream.unwrap_or(false); // Default to not streaming
 
     let colored_request_id = get_colored_request_id_with_relative(&request_id, request_start);
+    let want_timestamps = include_timestamps.unwrap_or(false);
     debug!(
-        "{} Streaming decision: stream_param={:?}, final_decision={}",
-        colored_request_id, stream, should_stream
+        "{} Streaming decision: stream_param={:?}, final_decision={}, timestamps={}",
+        colored_request_id, stream, should_stream, want_timestamps
     );
 
-    if should_stream {
+    // Route to appropriate handler based on streaming and timestamp requirements
+    if should_stream && want_timestamps {
+        return handle_tts_streaming_with_timestamps(
+            tts_instances,
+            input,
+            voice,
+            response_format,
+            speed,
+            initial_silence,
+            request_id,
+            request_start,
+        )
+        .await;
+    } else if should_stream {
         return handle_tts_streaming(
             tts_instances,
             input,
@@ -954,6 +974,148 @@ async fn handle_tts_streaming(
         .header("X-Accel-Buffering", "no") // Disable nginx buffering
         .header("Transfer-Encoding", "chunked") // Enable HTTP chunked transfer encoding
         .header("Access-Control-Allow-Origin", "*") // CORS for browser clients
+        .body(body)
+        .map_err(|e| {
+            SpeechError::Mp3Conversion(std::io::Error::new(std::io::ErrorKind::Other, e))
+        })?)
+}
+
+/// Word timestamp for lip sync
+#[derive(Serialize, Clone)]
+struct WordTimestamp {
+    word: String,
+    start: f32,
+    end: f32,
+}
+
+/// NDJSON message types for timestamped streaming
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum TimestampedMessage {
+    /// Word-level timestamps sent before audio
+    Timestamps { data: Vec<WordTimestamp> },
+    /// Base64-encoded PCM audio chunk
+    Audio { data: String },
+    /// Stream completion marker
+    Done,
+}
+
+/// Handle streaming TTS with word-level timestamps for lip sync
+///
+/// Returns NDJSON stream:
+/// 1. First line: {"type":"timestamps","data":[{"word":"Hello","start":0.0,"end":0.45},...]}
+/// 2. Following lines: {"type":"audio","data":"base64_pcm_chunk"}
+/// 3. Final line: {"type":"done"}
+async fn handle_tts_streaming_with_timestamps(
+    tts_instances: Vec<TTSKoko>,
+    input: String,
+    voice: String,
+    _response_format: AudioFormat,
+    speed: f32,
+    initial_silence: Option<usize>,
+    request_id: String,
+    request_start: Instant,
+) -> Result<Response, SpeechError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+
+    let colored_request_id = get_colored_request_id_with_relative(&request_id, request_start);
+    info!("{} TTS with timestamps starting", colored_request_id);
+
+    // Use first TTS instance for timestamped synthesis
+    let tts = tts_instances.first().ok_or_else(|| {
+        SpeechError::Mp3Conversion(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "No TTS instance available",
+        ))
+    })?;
+
+    // Generate audio with timestamps (batch mode for simplicity)
+    let result = tts
+        .tts_timestamped_raw_audio(
+            &input,
+            "en-us",
+            &voice,
+            speed,
+            initial_silence,
+            Some(&request_id),
+            Some("00"),
+            None,
+        )
+        .map_err(SpeechError::Koko)?;
+
+    let (raw_audio, alignments) = match result {
+        Some((audio, alignments)) => (audio, alignments),
+        None => {
+            return Err(SpeechError::Mp3Conversion(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "Timestamped model required but not loaded",
+            )));
+        }
+    };
+
+    // Convert alignments to our JSON format
+    let timestamps: Vec<WordTimestamp> = alignments
+        .into_iter()
+        .map(|a| WordTimestamp {
+            word: a.word,
+            start: a.start_sec,
+            end: a.end_sec,
+        })
+        .collect();
+
+    // Convert audio to 16-bit PCM
+    let mut pcm_data = Vec::with_capacity(raw_audio.len() * 2);
+    for sample in &raw_audio {
+        let pcm_sample = (sample * 32767.0).clamp(-32768.0, 32767.0) as i16;
+        pcm_data.extend_from_slice(&pcm_sample.to_le_bytes());
+    }
+
+    // Calculate audio duration
+    let duration_secs = raw_audio.len() as f64 / 24000.0;
+
+    info!(
+        "{} TTS with timestamps complete - {} words, {:.1}s audio, {} bytes",
+        colored_request_id,
+        timestamps.len(),
+        duration_secs,
+        pcm_data.len()
+    );
+
+    // Create NDJSON stream
+    let (tx, rx) = mpsc::unbounded_channel::<Result<String, std::io::Error>>();
+
+    // Send timestamps first
+    let timestamps_msg = TimestampedMessage::Timestamps { data: timestamps };
+    let timestamps_json = serde_json::to_string(&timestamps_msg).unwrap_or_default();
+    let _ = tx.send(Ok(format!("{}\n", timestamps_json)));
+
+    // Split audio into chunks and send as base64
+    const CHUNK_SIZE: usize = 8192; // ~170ms at 24kHz 16-bit
+    for chunk in pcm_data.chunks(CHUNK_SIZE) {
+        let encoded = BASE64.encode(chunk);
+        let audio_msg = TimestampedMessage::Audio { data: encoded };
+        let audio_json = serde_json::to_string(&audio_msg).unwrap_or_default();
+        let _ = tx.send(Ok(format!("{}\n", audio_json)));
+    }
+
+    // Send done marker
+    let done_msg = TimestampedMessage::Done;
+    let done_json = serde_json::to_string(&done_msg).unwrap_or_default();
+    let _ = tx.send(Ok(format!("{}\n", done_json)));
+
+    // Close channel
+    drop(tx);
+
+    // Create stream from receiver
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+    let body = Body::from_stream(stream);
+
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CONNECTION, "keep-alive")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("X-Accel-Buffering", "no")
+        .header("Access-Control-Allow-Origin", "*")
         .body(body)
         .map_err(|e| {
             SpeechError::Mp3Conversion(std::io::Error::new(std::io::ErrorKind::Other, e))
